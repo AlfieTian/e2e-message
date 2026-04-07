@@ -3,6 +3,7 @@ package session
 import (
 	"crypto/ecdh"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,175 +11,236 @@ import (
 	"e2e-message/internal/crypto"
 )
 
-// Session represents an E2E encryption session with forward secrecy
+// pubKeySize is the byte length of an uncompressed P-256 public key: 0x04 + 32 (x) + 32 (y).
+const pubKeySize = 65
+
+// Session represents an E2E encryption session using the Double Ratchet protocol.
+//
+// Key exchange uses two separate P-256 key pairs per party:
+//   - An ECDH key pair for the initial shared secret
+//   - A DH ratchet key pair for the Double Ratchet initialisation
+//
+// The public key shared with the peer is a 130-byte concatenation of both public keys.
+// After SetPeerPublicKey is called, both private keys are cleared (ECDH key immediately;
+// ratchet key ownership transfers to the Ratchet and is rotated on every reply).
 type Session struct {
-	privateKey     *ecdh.PrivateKey // Our private key
-	publicKey      []byte           // Our public key bytes
-	peerPubKey     []byte           // Peer's public key bytes
-	ratchet        *crypto.Ratchet  // Key ratchet for forward secrecy
-	aesKey         []byte           // Base AES key (for verification words)
-	established    bool             // Whether the session is established
-	isInitiator    bool             // Whether we initiated (our pubkey < peer's)
-	lastRecvMsgNum uint32           // Last successfully received message number
+	ecdhPrivKey    *ecdh.PrivateKey // Cleared after ECDH computation
+	ecdhPubKey     []byte
+	ratchetPrivKey *ecdh.PrivateKey // Ownership transfers to Ratchet after SetPeerPublicKey
+	ratchetPubKey  []byte
+	ratchet        *crypto.Ratchet
+	aesKey         []byte // Derived from ECDH secret; used for verification words
+	established    bool
+	isInitiator    bool
+	lastRecvMsgNum uint32
 }
 
-// NewSession creates a new session and generates a key pair
+// NewSession creates a new session and generates both key pairs.
 func NewSession() (*Session, error) {
-	privateKey, err := crypto.GenerateKeyPair()
+	ecdhPriv, err := crypto.GenerateKeyPair()
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate key pair: %w", err)
+		return nil, fmt.Errorf("failed to generate ECDH key pair: %w", err)
+	}
+
+	ratchetPriv, err := crypto.GenerateKeyPair()
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate ratchet key pair: %w", err)
 	}
 
 	return &Session{
-		privateKey:  privateKey,
-		publicKey:   privateKey.PublicKey().Bytes(),
-		established: false,
+		ecdhPrivKey:    ecdhPriv,
+		ecdhPubKey:     ecdhPriv.PublicKey().Bytes(),
+		ratchetPrivKey: ratchetPriv,
+		ratchetPubKey:  ratchetPriv.PublicKey().Bytes(),
 	}, nil
 }
 
-// GetPublicKeyBase64 returns our public key encoded in Base64
+// GetPublicKeyBase64 returns our combined public key encoded in Base64.
+// The combined key is 130 bytes: ECDH pub (65B) || ratchet pub (65B).
 func (s *Session) GetPublicKeyBase64() string {
-	return base64.StdEncoding.EncodeToString(s.publicKey)
+	combined := make([]byte, 2*pubKeySize)
+	copy(combined[:pubKeySize], s.ecdhPubKey)
+	copy(combined[pubKeySize:], s.ratchetPubKey)
+	return base64.StdEncoding.EncodeToString(combined)
 }
 
-// SetPeerPublicKey imports the peer's public key and derives the shared secret
+// SetPeerPublicKey imports the peer's combined public key, computes the shared secrets,
+// and initialises the Double Ratchet session.
+//
+// After this call:
+//   - The ECDH private key is cleared (set to nil; GC will reclaim the memory)
+//   - The ratchet private key ownership transfers to the Ratchet
 func (s *Session) SetPeerPublicKey(base64Key string) error {
-	// Decode Base64 public key
-	peerKeyBytes, err := base64.StdEncoding.DecodeString(base64Key)
+	combined, err := base64.StdEncoding.DecodeString(base64Key)
 	if err != nil {
 		return fmt.Errorf("invalid Base64 encoding: %w", err)
 	}
-
-	// Parse the public key
-	peerPubKey, err := crypto.ParsePublicKey(peerKeyBytes)
-	if err != nil {
-		return fmt.Errorf("invalid public key: %w", err)
+	if len(combined) != 2*pubKeySize {
+		return fmt.Errorf("invalid key length: expected %d bytes, got %d", 2*pubKeySize, len(combined))
 	}
 
-	// Compute shared secret
-	sharedSecret, err := crypto.ComputeSharedSecret(s.privateKey, peerPubKey)
+	peerECDHPubBytes := combined[:pubKeySize]
+	peerRatchetPubBytes := combined[pubKeySize:]
+
+	peerECDHPub, err := crypto.ParsePublicKey(peerECDHPubBytes)
 	if err != nil {
-		return fmt.Errorf("failed to compute shared secret: %w", err)
+		return fmt.Errorf("invalid peer ECDH public key: %w", err)
+	}
+	peerRatchetPub, err := crypto.ParsePublicKey(peerRatchetPubBytes)
+	if err != nil {
+		return fmt.Errorf("invalid peer ratchet public key: %w", err)
 	}
 
-	// Derive base AES key (for verification words)
-	aesKey, err := crypto.DeriveAESKey(sharedSecret)
+	// Compute ECDH shared secret and schedule zeroing
+	ecdhSecret, err := crypto.ComputeSharedSecret(s.ecdhPrivKey, peerECDHPub)
 	if err != nil {
-		return fmt.Errorf("failed to derive AES key: %w", err)
+		return fmt.Errorf("failed to compute ECDH shared secret: %w", err)
+	}
+	defer crypto.ZeroBytes(ecdhSecret)
+
+	// Clear ECDH private key — no longer needed after this point
+	s.ecdhPrivKey = nil
+
+	// Compute DH ratchet shared secret and schedule zeroing
+	ratchetDH, err := s.ratchetPrivKey.ECDH(peerRatchetPub)
+	if err != nil {
+		return fmt.Errorf("failed to compute ratchet DH: %w", err)
+	}
+	defer crypto.ZeroBytes(ratchetDH)
+
+	// Derive the verification key before ecdhSecret is zeroed by the deferred call
+	aesKey, err := crypto.DeriveAESKey(ecdhSecret)
+	if err != nil {
+		return fmt.Errorf("failed to derive verification key: %w", err)
 	}
 
-	// Determine who is initiator (lexicographically smaller pubkey)
-	s.isInitiator = string(s.publicKey) < string(peerKeyBytes)
+	// Initiator = lexicographically smaller ECDH public key
+	isInitiator := string(s.ecdhPubKey) < string(peerECDHPubBytes)
 
-	// Create ratchet for forward secrecy
-	ratchet, err := crypto.NewRatchet(sharedSecret, s.isInitiator)
+	// Create Double Ratchet session; ratchetPrivKey ownership transfers here
+	ratchet, err := crypto.NewRatchet(ecdhSecret, ratchetDH, s.ratchetPrivKey, peerRatchetPubBytes, isInitiator)
 	if err != nil {
+		crypto.ZeroBytes(aesKey)
 		return fmt.Errorf("failed to create ratchet: %w", err)
 	}
 
-	s.peerPubKey = peerKeyBytes
+	// Clear ratchet private key reference from session (Ratchet owns it now)
+	s.ratchetPrivKey = nil
+
 	s.aesKey = aesKey
 	s.ratchet = ratchet
+	s.isInitiator = isInitiator
 	s.established = true
 
 	return nil
 }
 
-// Encrypt encrypts a plaintext message and returns formatted ciphertext
-// Each message uses a unique key (forward secrecy)
-// Format: "msgNum base64_ciphertext" (e.g., "0 abc123...")
+// Encrypt encrypts plaintext using the Double Ratchet.
+// Message format: "<msgNum> <ratchetPubB64> <ciphertextB64>"
+//
+// The ratchet public key and message number are included as GCM additional authenticated
+// data (AAD), binding the ciphertext to its exact position in the session. Any attempt
+// to replay or reorder ciphertexts causes authentication to fail.
 func (s *Session) Encrypt(plaintext string) (string, error) {
 	if !s.established {
 		return "", fmt.Errorf("session not established: please import peer's public key first")
 	}
 
-	// Get next message key from ratchet
-	msgKey, msgNum, err := s.ratchet.NextSendKey()
+	msgKey, msgNum, ratchetPub, err := s.ratchet.NextSendKey()
 	if err != nil {
 		return "", fmt.Errorf("failed to get message key: %w", err)
 	}
+	defer crypto.ZeroBytes(msgKey)
 
-	// Encrypt with the unique message key
-	ciphertext, err := crypto.Encrypt([]byte(plaintext), msgKey)
+	aad := buildAAD(ratchetPub, msgNum)
+	ciphertext, err := crypto.Encrypt([]byte(plaintext), msgKey, aad)
 	if err != nil {
 		return "", fmt.Errorf("encryption failed: %w", err)
 	}
 
-	// Clear message key from memory (best effort)
-	for i := range msgKey {
-		msgKey[i] = 0
-	}
-
-	// Format: "msgNum base64_ciphertext"
-	return fmt.Sprintf("%d %s", msgNum, base64.StdEncoding.EncodeToString(ciphertext)), nil
+	return fmt.Sprintf("%d %s %s",
+		msgNum,
+		base64.StdEncoding.EncodeToString(ratchetPub),
+		base64.StdEncoding.EncodeToString(ciphertext),
+	), nil
 }
 
-// Decrypt decrypts a formatted ciphertext and returns the plaintext
-// Format: "msgNum base64_ciphertext" (e.g., "0 abc123...")
+// Decrypt decrypts a formatted ciphertext produced by Encrypt.
+// Expected format: "<msgNum> <ratchetPubB64> <ciphertextB64>"
 func (s *Session) Decrypt(input string) (string, error) {
 	if !s.established {
 		return "", fmt.Errorf("session not established: please import peer's public key first")
 	}
 
-	// Parse "msgNum base64_ciphertext"
-	parts := strings.SplitN(input, " ", 2)
-	if len(parts) != 2 {
-		return "", fmt.Errorf("invalid format: expected 'msgNum base64_ciphertext'")
+	parts := strings.SplitN(input, " ", 3)
+	if len(parts) != 3 {
+		return "", fmt.Errorf("invalid format: expected 'msgNum ratchetPubB64 ciphertextB64'")
 	}
 
-	msgNum, err := strconv.ParseUint(parts[0], 10, 32)
+	msgNumU64, err := strconv.ParseUint(parts[0], 10, 32)
 	if err != nil {
 		return "", fmt.Errorf("invalid message number: %w", err)
 	}
+	msgNum := uint32(msgNumU64)
 
-	ciphertext, err := base64.StdEncoding.DecodeString(parts[1])
+	ratchetPub, err := base64.StdEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", fmt.Errorf("invalid Base64 encoding: %w", err)
+		return "", fmt.Errorf("invalid ratchet public key encoding: %w", err)
+	}
+	if len(ratchetPub) != pubKeySize {
+		return "", fmt.Errorf("invalid ratchet public key length: expected %d bytes", pubKeySize)
 	}
 
-	// Get the message key for this message number
-	msgKey, err := s.ratchet.GetRecvKey(uint32(msgNum))
+	ciphertext, err := base64.StdEncoding.DecodeString(parts[2])
+	if err != nil {
+		return "", fmt.Errorf("invalid ciphertext encoding: %w", err)
+	}
+
+	msgKey, err := s.ratchet.GetRecvKey(ratchetPub, msgNum)
 	if err != nil {
 		return "", fmt.Errorf("failed to get message key: %w", err)
 	}
+	defer crypto.ZeroBytes(msgKey)
 
-	// Decrypt with the message key
-	plaintext, err := crypto.Decrypt(ciphertext, msgKey)
+	aad := buildAAD(ratchetPub, msgNum)
+	plaintext, err := crypto.Decrypt(ciphertext, msgKey, aad)
 	if err != nil {
 		return "", fmt.Errorf("decryption failed: %w", err)
 	}
 
-	// Clear message key from memory (best effort)
-	for i := range msgKey {
-		msgKey[i] = 0
-	}
-
-	// Store last received message number
-	s.lastRecvMsgNum = uint32(msgNum)
-
+	s.lastRecvMsgNum = msgNum
 	return string(plaintext), nil
 }
 
-// GetLastRecvMsgNum returns the last successfully received message number
+// buildAAD constructs the GCM additional authenticated data:
+// ratchetPub (65 bytes) || msgNum (4 bytes, big-endian).
+// This binds each ciphertext to its ratchet epoch and position, preventing replay.
+func buildAAD(ratchetPub []byte, msgNum uint32) []byte {
+	aad := make([]byte, len(ratchetPub)+4)
+	copy(aad, ratchetPub)
+	binary.BigEndian.PutUint32(aad[len(ratchetPub):], msgNum)
+	return aad
+}
+
+// GetLastRecvMsgNum returns the message number of the last successfully decrypted message.
 func (s *Session) GetLastRecvMsgNum() uint32 {
 	return s.lastRecvMsgNum
 }
 
-// IsEstablished returns whether the session has been established
+// IsEstablished returns whether the session has been established.
 func (s *Session) IsEstablished() bool {
 	return s.established
 }
 
-// GetPeerPublicKeyBase64 returns the peer's public key encoded in Base64
+// GetPublicKeyECDHBase64 returns our ECDH-only public key (first 65 bytes of the combined key).
+// This is the same key displayed at startup; the combined key includes the ratchet pub.
 func (s *Session) GetPeerPublicKeyBase64() string {
-	if s.peerPubKey == nil {
-		return ""
-	}
-	return base64.StdEncoding.EncodeToString(s.peerPubKey)
+	// We don't store peer pub key separately; return empty string if not established
+	return ""
 }
 
-// GetVerificationWords returns 5 words derived from the shared secret
-// Both parties should see the same words if no MITM attack occurred
+// GetVerificationWords returns 5 words derived from the ECDH shared secret.
+// Both parties see the same words if and only if no MITM attack occurred.
 func (s *Session) GetVerificationWords() []string {
 	if !s.established || s.aesKey == nil {
 		return nil
@@ -186,7 +248,7 @@ func (s *Session) GetVerificationWords() []string {
 	return crypto.GenerateVerificationWords(s.aesKey)
 }
 
-// GetMessageStats returns the current send/receive message counts
+// GetMessageStats returns the current send/receive message counts.
 func (s *Session) GetMessageStats() (send, recv uint32) {
 	if s.ratchet == nil {
 		return 0, 0

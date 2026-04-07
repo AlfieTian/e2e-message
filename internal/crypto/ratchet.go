@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"crypto/ecdh"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -10,146 +11,275 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
-// Ratchet implements a symmetric key ratchet for forward secrecy
-// Each message uses a unique key derived from the chain, and old keys are deleted
+// skippedKey identifies a cached message key for out-of-order delivery.
+// Keyed by ratchet epoch (sender's current DH ratchet pub key) and message number.
+type skippedKey struct {
+	ratchetPub string // raw bytes of sender's ratchet public key
+	msgNum     uint32
+}
+
+// Ratchet implements the Double Ratchet algorithm, combining:
+//   - A symmetric-key ratchet (KDF chain) for per-message key uniqueness and forward secrecy
+//   - A Diffie-Hellman ratchet for break-in recovery (post-compromise security)
+//
+// After any message is received, the next send triggers a DH ratchet step: a fresh
+// ephemeral key pair is generated, and new root/send chain keys are derived from
+// DH(our_new_key, peer_current_key). This ensures that compromise of the current
+// session state cannot decrypt future messages once the peer responds.
 type Ratchet struct {
-	sendChainKey []byte // Chain key for sending
-	recvChainKey []byte // Chain key for receiving
-	sendMsgNum   uint32 // Send message counter
-	recvMsgNum   uint32 // Receive message counter
-	skippedKeys  map[uint32][]byte // Cache for out-of-order messages
-	maxSkip      uint32 // Maximum messages to skip
-	mu           sync.Mutex
+	rootKey         []byte           // Root key; updated on each DH ratchet step
+	sendChainKey    []byte           // Symmetric chain key for sending
+	recvChainKey    []byte           // Symmetric chain key for receiving
+	sendRatchetPriv *ecdh.PrivateKey // Our current DH ratchet private key
+	sendRatchetPub  []byte           // Our current DH ratchet public key bytes
+	recvRatchetPub  []byte           // Peer's latest DH ratchet public key bytes
+	sendMsgNum      uint32           // Message counter in current sending chain
+	recvMsgNum      uint32           // Message counter in current receiving chain
+	skippedKeys     map[skippedKey][]byte
+	maxSkip         uint32
+	needsDHStep     bool // set after any successful receive; triggers DH step on next send
+	mu              sync.Mutex
 }
 
-// NewRatchet creates a new ratchet from a shared secret
-// The initiator and responder get mirrored send/recv chains
-func NewRatchet(sharedSecret []byte, isInitiator bool) (*Ratchet, error) {
-	// Derive two chain keys from the shared secret
-	hkdfReader := hkdf.New(sha256.New, sharedSecret, nil, []byte("e2e-ratchet-chains"))
-
-	chainKey1 := make([]byte, 32)
-	chainKey2 := make([]byte, 32)
-
-	if _, err := io.ReadFull(hkdfReader, chainKey1); err != nil {
-		return nil, fmt.Errorf("failed to derive chain key 1: %w", err)
+// NewRatchet creates a Double Ratchet session.
+//
+// ecdhSecret is the ECDH shared secret from the initial key exchange.
+// ratchetDH is DH(our_ratchet_priv, peer_ratchet_pub) = DH(peer_ratchet_priv, our_ratchet_pub).
+// sendRatchetPriv is our initial DH ratchet private key (ownership transfers to the Ratchet).
+// peerRatchetPub is the peer's initial DH ratchet public key bytes.
+// isInitiator must be consistent between both parties (e.g. lexicographically smaller ECDH pub key).
+func NewRatchet(ecdhSecret, ratchetDH []byte, sendRatchetPriv *ecdh.PrivateKey, peerRatchetPub []byte, isInitiator bool) (*Ratchet, error) {
+	rootKey, chainAB, chainBA, err := DeriveInitialChains(ecdhSecret, ratchetDH)
+	if err != nil {
+		return nil, err
 	}
-	if _, err := io.ReadFull(hkdfReader, chainKey2); err != nil {
-		return nil, fmt.Errorf("failed to derive chain key 2: %w", err)
-	}
+	defer ZeroBytes(chainAB)
+	defer ZeroBytes(chainBA)
 
-	r := &Ratchet{
-		skippedKeys: make(map[uint32][]byte),
-		maxSkip:     100, // Allow up to 100 skipped messages
-	}
-
-	// Initiator and responder use opposite chains
+	sendChain := make([]byte, 32)
+	recvChain := make([]byte, 32)
 	if isInitiator {
-		r.sendChainKey = chainKey1
-		r.recvChainKey = chainKey2
+		copy(sendChain, chainAB)
+		copy(recvChain, chainBA)
 	} else {
-		r.sendChainKey = chainKey2
-		r.recvChainKey = chainKey1
+		copy(sendChain, chainBA)
+		copy(recvChain, chainAB)
 	}
 
-	return r, nil
+	peerPub := make([]byte, len(peerRatchetPub))
+	copy(peerPub, peerRatchetPub)
+
+	return &Ratchet{
+		rootKey:         rootKey,
+		sendChainKey:    sendChain,
+		recvChainKey:    recvChain,
+		sendRatchetPriv: sendRatchetPriv,
+		sendRatchetPub:  sendRatchetPriv.PublicKey().Bytes(),
+		recvRatchetPub:  peerPub,
+		skippedKeys:     make(map[skippedKey][]byte),
+		maxSkip:         100,
+	}, nil
 }
 
-// NextSendKey returns the next message key for sending and ratchets forward
-func (r *Ratchet) NextSendKey() ([]byte, uint32, error) {
+// NextSendKey returns the message key, message number, and current DH ratchet public key
+// for the next outgoing message.
+//
+// If needsDHStep is set (i.e. we have received at least one message since the last send),
+// a DH ratchet step is performed first: a new ephemeral key pair is generated, and the
+// root + send chain keys are refreshed. This provides break-in recovery.
+func (r *Ratchet) NextSendKey() (msgKey []byte, msgNum uint32, ratchetPub []byte, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	msgKey, newChainKey, err := r.deriveKeys(r.sendChainKey, r.sendMsgNum)
-	if err != nil {
-		return nil, 0, err
+	if r.needsDHStep {
+		if err = r.dhRatchetStepSend(); err != nil {
+			return nil, 0, nil, fmt.Errorf("DH ratchet step failed: %w", err)
+		}
+		r.needsDHStep = false
 	}
 
-	msgNum := r.sendMsgNum
+	msgKey, newChainKey, err := kdfChain(r.sendChainKey, r.sendMsgNum)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+
+	ZeroBytes(r.sendChainKey)
 	r.sendChainKey = newChainKey
+	msgNum = r.sendMsgNum
 	r.sendMsgNum++
 
-	// Clear old chain key from memory (best effort)
-	return msgKey, msgNum, nil
+	ratchetPub = make([]byte, len(r.sendRatchetPub))
+	copy(ratchetPub, r.sendRatchetPub)
+
+	return msgKey, msgNum, ratchetPub, nil
 }
 
-// GetRecvKey returns the message key for a specific message number
-// Handles out-of-order message delivery
-func (r *Ratchet) GetRecvKey(msgNum uint32) ([]byte, error) {
+// dhRatchetStepSend generates a new DH ratchet key pair and derives fresh root + send chain keys.
+// Must be called with r.mu held.
+func (r *Ratchet) dhRatchetStepSend() error {
+	newPriv, err := GenerateKeyPair()
+	if err != nil {
+		return fmt.Errorf("failed to generate ratchet key: %w", err)
+	}
+
+	peerPub, err := ParsePublicKey(r.recvRatchetPub)
+	if err != nil {
+		return fmt.Errorf("invalid peer ratchet key: %w", err)
+	}
+
+	dhOutput, err := newPriv.ECDH(peerPub)
+	if err != nil {
+		return fmt.Errorf("DH computation failed: %w", err)
+	}
+	defer ZeroBytes(dhOutput)
+
+	newRootKey, newSendChain, err := KDF_RK(r.rootKey, dhOutput)
+	if err != nil {
+		return err
+	}
+
+	ZeroBytes(r.rootKey)
+	ZeroBytes(r.sendChainKey)
+	r.rootKey = newRootKey
+	r.sendChainKey = newSendChain
+	r.sendRatchetPriv = newPriv
+	r.sendRatchetPub = newPriv.PublicKey().Bytes()
+	r.sendMsgNum = 0
+
+	return nil
+}
+
+// GetRecvKey returns the message key for a received message.
+// If ratchetPubBytes differs from the stored peer ratchet pub key, a DH ratchet step is
+// performed to derive a new receive chain (break-in recovery on receipt of new DH key).
+// Handles out-of-order delivery within the current ratchet epoch.
+func (r *Ratchet) GetRecvKey(ratchetPubBytes []byte, msgNum uint32) ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// Check if we already have this key cached (out-of-order message)
-	if key, ok := r.skippedKeys[msgNum]; ok {
-		delete(r.skippedKeys, msgNum)
-		return key, nil
+	ratchetPubStr := string(ratchetPubBytes)
+
+	// Check skipped keys cache (handles out-of-order delivery within an epoch)
+	sk := skippedKey{ratchetPub: ratchetPubStr, msgNum: msgNum}
+	if key, ok := r.skippedKeys[sk]; ok {
+		// Zero and remove the cached entry; return the key to the caller for use then zeroing
+		keyCopy := make([]byte, len(key))
+		copy(keyCopy, key)
+		ZeroBytes(key)
+		delete(r.skippedKeys, sk)
+		r.needsDHStep = true
+		return keyCopy, nil
 	}
 
-	// Message from the past that we already processed
-	if msgNum < r.recvMsgNum {
-		return nil, fmt.Errorf("message %d already received or too old", msgNum)
-	}
-
-	// Check if we need to skip too many messages
-	if msgNum-r.recvMsgNum > r.maxSkip {
-		return nil, fmt.Errorf("too many skipped messages: %d", msgNum-r.recvMsgNum)
-	}
-
-	// Skip ahead and cache intermediate keys
-	for r.recvMsgNum < msgNum {
-		skipKey, newChainKey, err := r.deriveKeys(r.recvChainKey, r.recvMsgNum)
-		if err != nil {
+	// New DH ratchet epoch: perform DH ratchet step to derive the new receive chain
+	if ratchetPubStr != string(r.recvRatchetPub) {
+		if err := r.dhRatchetStepRecv(ratchetPubBytes); err != nil {
 			return nil, err
 		}
-		r.skippedKeys[r.recvMsgNum] = skipKey
-		r.recvChainKey = newChainKey
-		r.recvMsgNum++
 	}
 
-	// Now derive the key for the requested message
-	msgKey, newChainKey, err := r.deriveKeys(r.recvChainKey, r.recvMsgNum)
+	key, err := r.skipAndGet(ratchetPubStr, msgNum)
 	if err != nil {
 		return nil, err
 	}
 
+	r.needsDHStep = true
+	return key, nil
+}
+
+// dhRatchetStepRecv derives a new receive chain key using the peer's new DH ratchet key.
+// Must be called with r.mu held.
+func (r *Ratchet) dhRatchetStepRecv(newPeerPubBytes []byte) error {
+	newPeerPub, err := ParsePublicKey(newPeerPubBytes)
+	if err != nil {
+		return fmt.Errorf("invalid ratchet public key: %w", err)
+	}
+
+	dhOutput, err := r.sendRatchetPriv.ECDH(newPeerPub)
+	if err != nil {
+		return fmt.Errorf("DH computation failed: %w", err)
+	}
+	defer ZeroBytes(dhOutput)
+
+	newRootKey, newRecvChain, err := KDF_RK(r.rootKey, dhOutput)
+	if err != nil {
+		return err
+	}
+
+	ZeroBytes(r.rootKey)
+	ZeroBytes(r.recvChainKey)
+	r.rootKey = newRootKey
+	r.recvChainKey = newRecvChain
+	r.recvRatchetPub = make([]byte, len(newPeerPubBytes))
+	copy(r.recvRatchetPub, newPeerPubBytes)
+	r.recvMsgNum = 0
+
+	return nil
+}
+
+// skipAndGet advances the receive chain to msgNum, caching intermediate keys for later
+// out-of-order delivery. Must be called with r.mu held.
+func (r *Ratchet) skipAndGet(ratchetPubStr string, msgNum uint32) ([]byte, error) {
+	if msgNum < r.recvMsgNum {
+		return nil, fmt.Errorf("message %d already received or too old", msgNum)
+	}
+	if msgNum-r.recvMsgNum > r.maxSkip {
+		return nil, fmt.Errorf("too many skipped messages: %d", msgNum-r.recvMsgNum)
+	}
+
+	for r.recvMsgNum < msgNum {
+		skipKey, newChainKey, err := kdfChain(r.recvChainKey, r.recvMsgNum)
+		if err != nil {
+			return nil, err
+		}
+		r.skippedKeys[skippedKey{ratchetPub: ratchetPubStr, msgNum: r.recvMsgNum}] = skipKey
+		ZeroBytes(r.recvChainKey)
+		r.recvChainKey = newChainKey
+		r.recvMsgNum++
+	}
+
+	msgKey, newChainKey, err := kdfChain(r.recvChainKey, r.recvMsgNum)
+	if err != nil {
+		return nil, err
+	}
+	ZeroBytes(r.recvChainKey)
 	r.recvChainKey = newChainKey
 	r.recvMsgNum++
 
 	return msgKey, nil
 }
 
-// deriveKeys derives a message key and the next chain key from the current chain key
-func (r *Ratchet) deriveKeys(chainKey []byte, msgNum uint32) ([]byte, []byte, error) {
-	// Create input with message number for uniqueness
-	input := make([]byte, 36)
-	copy(input[:32], chainKey)
-	binary.BigEndian.PutUint32(input[32:], msgNum)
+// kdfChain derives a message key and the next chain key from the current chain key.
+// chainKey is used as the HKDF salt (secret); msgNum is the IKM providing per-message uniqueness.
+// Both outputs are independent because they use different info strings.
+func kdfChain(chainKey []byte, msgNum uint32) (msgKey []byte, newChainKey []byte, err error) {
+	msgNumBytes := make([]byte, 4)
+	binary.BigEndian.PutUint32(msgNumBytes, msgNum)
 
-	hkdfReader := hkdf.New(sha256.New, input, nil, []byte("e2e-msg-key"))
-
-	msgKey := make([]byte, 32)
-	if _, err := io.ReadFull(hkdfReader, msgKey); err != nil {
+	hkdfReader := hkdf.New(sha256.New, msgNumBytes, chainKey, []byte("e2e-msg-key"))
+	msgKey = make([]byte, 32)
+	if _, err = io.ReadFull(hkdfReader, msgKey); err != nil {
 		return nil, nil, fmt.Errorf("failed to derive message key: %w", err)
 	}
 
-	// Derive next chain key
-	hkdfReader = hkdf.New(sha256.New, input, nil, []byte("e2e-chain-key"))
-	newChainKey := make([]byte, 32)
-	if _, err := io.ReadFull(hkdfReader, newChainKey); err != nil {
-		return nil, nil, fmt.Errorf("failed to derive chain key: %w", err)
+	hkdfReader = hkdf.New(sha256.New, msgNumBytes, chainKey, []byte("e2e-chain-key"))
+	newChainKey = make([]byte, 32)
+	if _, err = io.ReadFull(hkdfReader, newChainKey); err != nil {
+		ZeroBytes(msgKey)
+		return nil, nil, fmt.Errorf("failed to derive next chain key: %w", err)
 	}
 
 	return msgKey, newChainKey, nil
 }
 
-// GetSendMsgNum returns the current send message number
+// GetSendMsgNum returns the current send message number.
 func (r *Ratchet) GetSendMsgNum() uint32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.sendMsgNum
 }
 
-// GetRecvMsgNum returns the current receive message number
+// GetRecvMsgNum returns the current receive message number.
 func (r *Ratchet) GetRecvMsgNum() uint32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
