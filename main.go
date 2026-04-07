@@ -39,6 +39,7 @@ func main() {
 	fmt.Println("Your public key (share this with your peer):")
 	fmt.Println(sess.GetPublicKeyBase64())
 	fmt.Println()
+	fmt.Println("NOTE: Key is ~174 chars (ECDH + DH ratchet keys combined).")
 	fmt.Println("Type 'help' for available commands.")
 	fmt.Println()
 
@@ -220,9 +221,6 @@ func handleStatus(sess *session.Session) {
 
 	if sess.IsEstablished() {
 		fmt.Println()
-		fmt.Println("Peer's public key:")
-		fmt.Println(sess.GetPeerPublicKeyBase64())
-		fmt.Println()
 		words := sess.GetVerificationWords()
 		if words != nil {
 			fmt.Println("Verification words:")
@@ -234,7 +232,7 @@ func handleStatus(sess *session.Session) {
 		if recv > 0 {
 			fmt.Printf("Last received message: #%d\n", sess.GetLastRecvMsgNum())
 		}
-		fmt.Println("(Each message uses a unique key for forward secrecy)")
+		fmt.Println("(Double Ratchet: each message uses a unique key; DH step on every reply)")
 	}
 }
 
@@ -243,7 +241,7 @@ func handleHelp() {
 	fmt.Println()
 	fmt.Println("  key <base64-public-key>  Import peer's public key to establish secure channel")
 	fmt.Println("  e <plaintext>            Encrypt a message")
-	fmt.Println("  <msgNum> <ciphertext>    Decrypt (auto-detected, no 'd' needed)")
+	fmt.Println("  <msgNum> <ratchetKey> <ciphertext>  Decrypt (auto-detected, no 'd' needed)")
 	fmt.Println("  status                   Show current session status")
 	fmt.Println("  help                     Show this help message")
 	fmt.Println("  quit / exit / q          Exit the program")
@@ -251,10 +249,18 @@ func handleHelp() {
 	fmt.Println("=== Usage Flow ===")
 	fmt.Println()
 	fmt.Println("1. Share your public key with your peer (displayed at startup)")
+	fmt.Println("   (Key is ~174 chars: ECDH pub + DH ratchet pub combined)")
 	fmt.Println("2. Import your peer's public key using: key <their-public-key>")
 	fmt.Println("3. Verify the 5 words match on both sides (MITM protection)")
 	fmt.Println("4. Encrypt: e <your message>")
-	fmt.Println("5. Decrypt: paste the received message directly (e.g., 0 abc123...)")
+	fmt.Println("5. Decrypt: paste the received message directly")
+	fmt.Println("   Format: <msgNum> <ratchetPubKey> <ciphertext>")
+	fmt.Println()
+	fmt.Println("=== Security ===")
+	fmt.Println()
+	fmt.Println("  - Double Ratchet: symmetric + DH ratchet for forward secrecy and break-in recovery")
+	fmt.Println("  - DH ratchet step performed before every reply (after receiving a message)")
+	fmt.Println("  - GCM AAD binds each ciphertext to its session position (replay protection)")
 	fmt.Println()
 	fmt.Println("=== Exit ===")
 	fmt.Println()
