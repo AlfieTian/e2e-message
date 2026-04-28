@@ -11,6 +11,18 @@
 ### Changed
 - Bump minimum Go to 1.25 and `golang.org/x/crypto` to v0.50.0
 
+## [v0.2.0]
+
+### Features
+- Replace single-key AES-GCM with the Double Ratchet protocol: per-message symmetric chain keys plus a DH ratchet step on every reply, providing forward secrecy and break-in recovery
+- Bind every ciphertext to its session position via GCM AAD (ratchet pub key + msgNum) for replay protection
+- Zero sensitive byte slices (chain keys, message keys, DH outputs) after use
+
+### Changed
+- Combined public key now ~174 base64 chars (ECDH pub + DH ratchet pub)
+- Help text and status output updated for the Double Ratchet model
+- README rewritten in English; Chinese version moved to `README_zh.md`
+
 ## [v0.1.2]
 
 ### Features
