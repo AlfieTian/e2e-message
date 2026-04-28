@@ -12,7 +12,7 @@ Go to [GitHub Releases](https://github.com/AlfieTian/e2e-message/releases) to do
 
 ### Build from Source
 
-Requires Go 1.21 or later.
+Requires Go 1.25 or later.
 
 ```bash
 git clone git@github.com:AlfieTian/e2e-message.git

@@ -12,7 +12,7 @@
 
 ### 从源码构建
 
-需要 Go 1.21 或更高版本。
+需要 Go 1.25 或更高版本。
 
 ```bash
 git clone git@github.com:AlfieTian/e2e-message.git
