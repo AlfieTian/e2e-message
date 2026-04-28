@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -410,6 +411,91 @@ func TestSessionReplayRejected(t *testing.T) {
 	// Replaying the same ciphertext must fail (message already consumed / too old)
 	if _, err := bob.Decrypt(ct); err == nil {
 		t.Error("Expected replay to be rejected, but decryption succeeded")
+	}
+}
+
+func TestSessionAuthFailureDoesNotAdvanceRatchet(t *testing.T) {
+	alice, _ := session.NewSession()
+	bob, _ := session.NewSession()
+
+	alice.SetPeerPublicKey(bob.GetPublicKeyBase64())
+	bob.SetPeerPublicKey(alice.GetPublicKeyBase64())
+
+	ct, err := alice.Encrypt("secret")
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+
+	parts := strings.SplitN(ct, " ", 3)
+	if len(parts) != 3 {
+		t.Fatalf("Expected 3-part message format, got: %q", ct)
+	}
+
+	ciphertext, err := base64.StdEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatalf("Decode ciphertext: %v", err)
+	}
+	ciphertext[len(ciphertext)-1] ^= 0x01
+	tampered := parts[0] + " " + parts[1] + " " + base64.StdEncoding.EncodeToString(ciphertext)
+
+	if _, err := bob.Decrypt(tampered); err == nil {
+		t.Fatal("Expected tampered message to fail authentication")
+	}
+
+	pt, err := bob.Decrypt(ct)
+	if err != nil {
+		t.Fatalf("Valid message failed after auth failure rollback: %v", err)
+	}
+	if pt != "secret" {
+		t.Fatalf("Decrypted text mismatch: got %q", pt)
+	}
+}
+
+func TestSessionForgedHeaderDoesNotAdvanceRatchet(t *testing.T) {
+	alice, _ := session.NewSession()
+	bob, _ := session.NewSession()
+
+	alice.SetPeerPublicKey(bob.GetPublicKeyBase64())
+	bob.SetPeerPublicKey(alice.GetPublicKeyBase64())
+
+	// Forge a message with a brand new ratchet pub key and a msgNum that
+	// exceeds Ratchet.maxSkip (100). This causes GetRecvKey to perform a
+	// dhRatchetStepRecv successfully and then fail in skipAndGet — the
+	// error path that must also roll the ratchet back.
+	forgedKey, err := crypto.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	forgedPub := base64.StdEncoding.EncodeToString(forgedKey.PublicKey().Bytes())
+	forgedCt := base64.StdEncoding.EncodeToString([]byte("not-a-real-ciphertext"))
+	forged := "9999 " + forgedPub + " " + forgedCt
+
+	if _, err := bob.Decrypt(forged); err == nil {
+		t.Fatal("Expected forged out-of-range message to fail")
+	}
+
+	ct, err := alice.Encrypt("hello")
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	pt, err := bob.Decrypt(ct)
+	if err != nil {
+		t.Fatalf("Valid message failed after forged-header rollback: %v", err)
+	}
+	if pt != "hello" {
+		t.Fatalf("Decrypted text mismatch: got %q", pt)
+	}
+}
+
+func TestSessionRejectsRepeatedPeerKeyImport(t *testing.T) {
+	alice, _ := session.NewSession()
+	bob, _ := session.NewSession()
+
+	if err := alice.SetPeerPublicKey(bob.GetPublicKeyBase64()); err != nil {
+		t.Fatalf("First key import failed: %v", err)
+	}
+	if err := alice.SetPeerPublicKey(bob.GetPublicKeyBase64()); err == nil {
+		t.Fatal("Expected repeated key import to fail")
 	}
 }
 

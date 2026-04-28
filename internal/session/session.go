@@ -23,6 +23,9 @@ const pubKeySize = 65
 // The public key shared with the peer is a 130-byte concatenation of both public keys.
 // After SetPeerPublicKey is called, both private keys are cleared (ECDH key immediately;
 // ratchet key ownership transfers to the Ratchet and is rotated on every reply).
+//
+// Session is not safe for concurrent use. Encrypt/Decrypt rely on a snapshot/restore
+// pattern that assumes a single in-flight operation; callers must serialise access.
 type Session struct {
 	ecdhPrivKey    *ecdh.PrivateKey // Cleared after ECDH computation
 	ecdhPubKey     []byte
@@ -71,6 +74,13 @@ func (s *Session) GetPublicKeyBase64() string {
 //   - The ECDH private key is cleared (set to nil; GC will reclaim the memory)
 //   - The ratchet private key ownership transfers to the Ratchet
 func (s *Session) SetPeerPublicKey(base64Key string) error {
+	if s.established {
+		return fmt.Errorf("session already established")
+	}
+	if s.ecdhPrivKey == nil || s.ratchetPrivKey == nil {
+		return fmt.Errorf("session keys cleared by a prior failed import; create a new session")
+	}
+
 	combined, err := base64.StdEncoding.DecodeString(base64Key)
 	if err != nil {
 		return fmt.Errorf("invalid Base64 encoding: %w", err)
@@ -196,8 +206,11 @@ func (s *Session) Decrypt(input string) (string, error) {
 		return "", fmt.Errorf("invalid ciphertext encoding: %w", err)
 	}
 
+	snapshot := s.ratchet.Snapshot()
+	defer snapshot.Wipe()
 	msgKey, err := s.ratchet.GetRecvKey(ratchetPub, msgNum)
 	if err != nil {
+		s.ratchet.Restore(snapshot)
 		return "", fmt.Errorf("failed to get message key: %w", err)
 	}
 	defer crypto.ZeroBytes(msgKey)
@@ -205,6 +218,7 @@ func (s *Session) Decrypt(input string) (string, error) {
 	aad := buildAAD(ratchetPub, msgNum)
 	plaintext, err := crypto.Decrypt(ciphertext, msgKey, aad)
 	if err != nil {
+		s.ratchet.Restore(snapshot)
 		return "", fmt.Errorf("decryption failed: %w", err)
 	}
 
