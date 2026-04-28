@@ -41,6 +41,91 @@ type Ratchet struct {
 	mu              sync.Mutex
 }
 
+// Snapshot returns a deep copy of the ratchet state that can be restored if a
+// speculative receive operation later fails authentication.
+func (r *Ratchet) Snapshot() *Ratchet {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.cloneLocked()
+}
+
+// Restore replaces the current ratchet state with a previously captured
+// snapshot. It is intended for rolling back failed authenticated decryptions.
+func (r *Ratchet) Restore(snapshot *Ratchet) {
+	if snapshot == nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.zeroLocked()
+	r.rootKey = cloneBytes(snapshot.rootKey)
+	r.sendChainKey = cloneBytes(snapshot.sendChainKey)
+	r.recvChainKey = cloneBytes(snapshot.recvChainKey)
+	r.sendRatchetPriv = snapshot.sendRatchetPriv
+	r.sendRatchetPub = cloneBytes(snapshot.sendRatchetPub)
+	r.recvRatchetPub = cloneBytes(snapshot.recvRatchetPub)
+	r.sendMsgNum = snapshot.sendMsgNum
+	r.recvMsgNum = snapshot.recvMsgNum
+	r.skippedKeys = cloneSkippedKeys(snapshot.skippedKeys)
+	r.maxSkip = snapshot.maxSkip
+	r.needsDHStep = snapshot.needsDHStep
+}
+
+// Wipe clears byte slices held by this ratchet copy. It does not destroy the
+// ecdh.PrivateKey pointer because Go does not expose mutable key bytes.
+func (r *Ratchet) Wipe() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.zeroLocked()
+}
+
+func (r *Ratchet) cloneLocked() *Ratchet {
+	return &Ratchet{
+		rootKey:         cloneBytes(r.rootKey),
+		sendChainKey:    cloneBytes(r.sendChainKey),
+		recvChainKey:    cloneBytes(r.recvChainKey),
+		sendRatchetPriv: r.sendRatchetPriv,
+		sendRatchetPub:  cloneBytes(r.sendRatchetPub),
+		recvRatchetPub:  cloneBytes(r.recvRatchetPub),
+		sendMsgNum:      r.sendMsgNum,
+		recvMsgNum:      r.recvMsgNum,
+		skippedKeys:     cloneSkippedKeys(r.skippedKeys),
+		maxSkip:         r.maxSkip,
+		needsDHStep:     r.needsDHStep,
+	}
+}
+
+func (r *Ratchet) zeroLocked() {
+	ZeroBytes(r.rootKey)
+	ZeroBytes(r.sendChainKey)
+	ZeroBytes(r.recvChainKey)
+	ZeroBytes(r.sendRatchetPub)
+	ZeroBytes(r.recvRatchetPub)
+	for _, key := range r.skippedKeys {
+		ZeroBytes(key)
+	}
+}
+
+func cloneBytes(in []byte) []byte {
+	if in == nil {
+		return nil
+	}
+	out := make([]byte, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneSkippedKeys(in map[skippedKey][]byte) map[skippedKey][]byte {
+	out := make(map[skippedKey][]byte, len(in))
+	for key, value := range in {
+		out[key] = cloneBytes(value)
+	}
+	return out
+}
+
 // NewRatchet creates a Double Ratchet session.
 //
 // ecdhSecret is the ECDH shared secret from the initial key exchange.
