@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.2.1]
+
+### Security
+- Roll back the Double Ratchet on any decrypt failure (AEAD mismatch or out-of-range message number with a forged ratchet pub key), preventing a forged header from desynchronising the receiver
+- Reject repeated `key` imports so a second peer key cannot overwrite an established session
+- Exclude encrypt/decrypt/key inputs from the liner history file
+- Harden the release workflow against shell injection from the `tag` input and validate tag format
+
+### Changed
+- Bump minimum Go to 1.25 and `golang.org/x/crypto` to v0.50.0
+
 ## [v0.1.2]
 
 ### Features
