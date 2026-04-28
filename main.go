@@ -70,8 +70,9 @@ func main() {
 			continue
 		}
 
-		// Add to history
-		line.AppendHistory(input)
+		if shouldAddHistory(input) {
+			line.AppendHistory(input)
+		}
 
 		// Check if input starts with number + space (auto-decrypt)
 		if startsWithNumberSpace(input) {
@@ -126,6 +127,12 @@ func startsWithNumberSpace(input string) bool {
 		}
 	}
 	return true
+}
+
+func shouldAddHistory(input string) bool {
+	parts := strings.SplitN(input, " ", 2)
+	cmd := strings.ToLower(parts[0])
+	return cmd != "e" && cmd != "d" && cmd != "key" && !startsWithNumberSpace(input)
 }
 
 func handleCtrlC() bool {

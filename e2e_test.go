@@ -499,6 +499,24 @@ func TestSessionRejectsRepeatedPeerKeyImport(t *testing.T) {
 	}
 }
 
+func TestSensitiveInputsAreNotAddedToHistory(t *testing.T) {
+	sensitive := []string{
+		"e secret message",
+		"d 0 ratchet ciphertext",
+		"key public-key",
+		"0 ratchet ciphertext",
+	}
+	for _, input := range sensitive {
+		if shouldAddHistory(input) {
+			t.Fatalf("Expected %q to be excluded from history", input)
+		}
+	}
+
+	if !shouldAddHistory("status") {
+		t.Fatal("Expected status to be included in history")
+	}
+}
+
 func TestSessionNotEstablished(t *testing.T) {
 	sess, err := session.NewSession()
 	if err != nil {
