@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [v0.3.0]
 
 ### Security
 - Post-quantum hybrid handshake: P-256 ECDH combined with ML-KEM-1024 (FIPS 203, Go standard library `crypto/mlkem`). The session master secret is `HKDF(ECDH || ML-KEM_init || ML-KEM_resp)` bound to a transcript hash of all handshake messages, so it remains secret if either algorithm is unbroken (protects recorded traffic against future quantum attacks)
