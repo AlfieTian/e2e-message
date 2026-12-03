@@ -39,7 +39,7 @@ func main() {
 	fmt.Println("Your public key (share this with your peer):")
 	fmt.Println(sess.GetPublicKeyBase64())
 	fmt.Println()
-	fmt.Println("NOTE: Key is ~174 chars (ECDH + DH ratchet keys combined).")
+	fmt.Println("NOTE: Key is ~2268 chars (P-256 ECDH + DH ratchet + ML-KEM-1024 post-quantum key).")
 	fmt.Println("Type 'help' for available commands.")
 	fmt.Println()
 
@@ -166,17 +166,22 @@ func confirmExit() bool {
 
 func handleKey(sess *session.Session, base64Key string) {
 	if base64Key == "" {
-		fmt.Println("Usage: key <base64-public-key>")
+		fmt.Println("Usage: key <peer-public-key | peer-handshake>")
 		return
 	}
 
-	if err := sess.SetPeerPublicKey(base64Key); err != nil {
+	if err := sess.ImportKey(base64Key); err != nil {
 		fmt.Printf("Error: %v\n", err)
 		return
 	}
 
-	fmt.Println("Peer public key imported successfully!")
-	fmt.Println("Secure channel established. You can now encrypt and decrypt messages.")
+	if sess.IsPending() {
+		printHandshake(sess)
+		return
+	}
+
+	fmt.Println("Peer handshake imported successfully!")
+	fmt.Println("Secure channel established (hybrid P-256 + ML-KEM-1024). You can now encrypt and decrypt messages.")
 	fmt.Println()
 
 	// Display verification words
@@ -187,6 +192,15 @@ func handleKey(sess *session.Session, base64Key string) {
 		fmt.Printf("  %s\n", strings.Join(words, " - "))
 		fmt.Println()
 	}
+}
+
+func printHandshake(sess *session.Session) {
+	fmt.Println("Peer public key imported successfully!")
+	fmt.Println()
+	fmt.Println("Send this handshake to your peer (post-quantum ML-KEM ciphertext):")
+	fmt.Println(sess.GetHandshakeBase64())
+	fmt.Println()
+	fmt.Println("Then import the peer's handshake with: key <their-handshake>")
 }
 
 func handleEncrypt(sess *session.Session, plaintext string) {
@@ -226,6 +240,12 @@ func handleStatus(sess *session.Session) {
 	fmt.Println("Your public key:")
 	fmt.Println(sess.GetPublicKeyBase64())
 
+	if sess.IsPending() {
+		fmt.Println()
+		fmt.Println("Waiting for the peer's handshake. Your handshake (send to peer):")
+		fmt.Println(sess.GetHandshakeBase64())
+	}
+
 	if sess.IsEstablished() {
 		fmt.Println()
 		words := sess.GetVerificationWords()
@@ -246,7 +266,7 @@ func handleStatus(sess *session.Session) {
 func handleHelp() {
 	fmt.Println("=== Available Commands ===")
 	fmt.Println()
-	fmt.Println("  key <base64-public-key>  Import peer's public key to establish secure channel")
+	fmt.Println("  key <peer-key>           Import peer's public key, then peer's handshake")
 	fmt.Println("  e <plaintext>            Encrypt a message")
 	fmt.Println("  <msgNum> <ratchetKey> <ciphertext>  Decrypt (auto-detected, no 'd' needed)")
 	fmt.Println("  status                   Show current session status")
@@ -256,15 +276,19 @@ func handleHelp() {
 	fmt.Println("=== Usage Flow ===")
 	fmt.Println()
 	fmt.Println("1. Share your public key with your peer (displayed at startup)")
-	fmt.Println("   (Key is ~174 chars: ECDH pub + DH ratchet pub combined)")
+	fmt.Println("   (Key is ~2268 chars: ECDH pub + DH ratchet pub + ML-KEM-1024 key)")
 	fmt.Println("2. Import your peer's public key using: key <their-public-key>")
-	fmt.Println("3. Verify the 5 words match on both sides (MITM protection)")
-	fmt.Println("4. Encrypt: e <your message>")
-	fmt.Println("5. Decrypt: paste the received message directly")
+	fmt.Println("   This prints a handshake (~2092 chars); send it to your peer")
+	fmt.Println("3. Import your peer's handshake using: key <their-handshake>")
+	fmt.Println("4. Verify the 5 words match on both sides (MITM protection)")
+	fmt.Println("5. Encrypt: e <your message>")
+	fmt.Println("6. Decrypt: paste the received message directly")
 	fmt.Println("   Format: <msgNum> <ratchetPubKey> <ciphertext>")
 	fmt.Println()
 	fmt.Println("=== Security ===")
 	fmt.Println()
+	fmt.Println("  - Hybrid post-quantum handshake: P-256 ECDH + ML-KEM-1024 (FIPS 203);")
+	fmt.Println("    secure as long as either algorithm is unbroken")
 	fmt.Println("  - Double Ratchet: symmetric + DH ratchet for forward secrecy and break-in recovery")
 	fmt.Println("  - DH ratchet step performed before every reply (after receiving a message)")
 	fmt.Println("  - GCM AAD binds each ciphertext to its session position (replay protection)")

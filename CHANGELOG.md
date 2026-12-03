@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+- Post-quantum hybrid handshake: P-256 ECDH combined with ML-KEM-1024 (FIPS 203, Go standard library `crypto/mlkem`). The session master secret is `HKDF(ECDH || ML-KEM_init || ML-KEM_resp)` bound to a transcript hash of all handshake messages, so it remains secret if either algorithm is unbroken (protects recorded traffic against future quantum attacks)
+- Verification words are now derived from the hybrid master secret, so substituting the ML-KEM key is detected
+- Reject importing your own public key or handshake
+
+### Changed
+- **Breaking:** the key exchange now has two steps. `key <peer-public-key>` prints a handshake to send to the peer; `key <peer-handshake>` completes the session. Public keys grow to ~2268 Base64 chars (handshake ~2092); v0.2.x keys are rejected with an upgrade hint
+- HKDF protocol salt bumped to `e2e-message-protocol-v2`
+
 ## [v0.2.1]
 
 ### Security

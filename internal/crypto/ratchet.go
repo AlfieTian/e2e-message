@@ -128,7 +128,8 @@ func cloneSkippedKeys(in map[skippedKey][]byte) map[skippedKey][]byte {
 
 // NewRatchet creates a Double Ratchet session.
 //
-// ecdhSecret is the ECDH shared secret from the initial key exchange.
+// ecdhSecret is the handshake master secret (the hybrid ECDH + ML-KEM secret from
+// DeriveHybridSecret in production use).
 // ratchetDH is DH(our_ratchet_priv, peer_ratchet_pub) = DH(peer_ratchet_priv, our_ratchet_pub).
 // sendRatchetPriv is our initial DH ratchet private key (ownership transfers to the Ratchet).
 // peerRatchetPub is the peer's initial DH ratchet public key bytes.

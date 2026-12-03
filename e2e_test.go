@@ -244,6 +244,39 @@ func TestRatchetDHStepOnReply(t *testing.T) {
 	}
 }
 
+// completeHandshake runs both steps of the hybrid handshake between two fresh sessions.
+func completeHandshake(t *testing.T, alice, bob *session.Session) {
+	t.Helper()
+	if err := alice.ImportKey(bob.GetPublicKeyBase64()); err != nil {
+		t.Fatalf("Alice failed to import Bob's key: %v", err)
+	}
+	if err := bob.ImportKey(alice.GetPublicKeyBase64()); err != nil {
+		t.Fatalf("Bob failed to import Alice's key: %v", err)
+	}
+	if err := alice.ImportKey(bob.GetHandshakeBase64()); err != nil {
+		t.Fatalf("Alice failed to import Bob's handshake: %v", err)
+	}
+	if err := bob.ImportKey(alice.GetHandshakeBase64()); err != nil {
+		t.Fatalf("Bob failed to import Alice's handshake: %v", err)
+	}
+	if !alice.IsEstablished() || !bob.IsEstablished() {
+		t.Fatal("Sessions not established after handshake")
+	}
+}
+
+func newEstablishedPair(t *testing.T) (alice, bob *session.Session) {
+	t.Helper()
+	var err error
+	if alice, err = session.NewSession(); err != nil {
+		t.Fatal(err)
+	}
+	if bob, err = session.NewSession(); err != nil {
+		t.Fatal(err)
+	}
+	completeHandshake(t, alice, bob)
+	return alice, bob
+}
+
 func TestSessionE2E(t *testing.T) {
 	alice, err := session.NewSession()
 	if err != nil {
@@ -263,6 +296,15 @@ func TestSessionE2E(t *testing.T) {
 	}
 	if err := bob.SetPeerPublicKey(alicePubKey); err != nil {
 		t.Fatalf("Bob failed to import Alice's key: %v", err)
+	}
+	if alice.IsEstablished() || !alice.IsPending() {
+		t.Fatal("Alice should be pending until Bob's handshake is imported")
+	}
+	if err := alice.SetPeerHandshake(bob.GetHandshakeBase64()); err != nil {
+		t.Fatalf("Alice failed to import Bob's handshake: %v", err)
+	}
+	if err := bob.SetPeerHandshake(alice.GetHandshakeBase64()); err != nil {
+		t.Fatalf("Bob failed to import Alice's handshake: %v", err)
 	}
 
 	if !alice.IsEstablished() {
@@ -308,11 +350,7 @@ func TestSessionE2E(t *testing.T) {
 }
 
 func TestSessionForwardSecrecy(t *testing.T) {
-	alice, _ := session.NewSession()
-	bob, _ := session.NewSession()
-
-	alice.SetPeerPublicKey(bob.GetPublicKeyBase64())
-	bob.SetPeerPublicKey(alice.GetPublicKeyBase64())
+	alice, bob := newEstablishedPair(t)
 
 	message := "Same message"
 	var ciphertexts []string
@@ -346,11 +384,7 @@ func TestSessionForwardSecrecy(t *testing.T) {
 }
 
 func TestSessionDHRatchetRotation(t *testing.T) {
-	alice, _ := session.NewSession()
-	bob, _ := session.NewSession()
-
-	alice.SetPeerPublicKey(bob.GetPublicKeyBase64())
-	bob.SetPeerPublicKey(alice.GetPublicKeyBase64())
+	alice, bob := newEstablishedPair(t)
 
 	// Alice sends, Bob receives (triggers Bob's needsDHStep)
 	ct1, err := alice.Encrypt("msg 1")
@@ -392,11 +426,7 @@ func TestSessionDHRatchetRotation(t *testing.T) {
 }
 
 func TestSessionReplayRejected(t *testing.T) {
-	alice, _ := session.NewSession()
-	bob, _ := session.NewSession()
-
-	alice.SetPeerPublicKey(bob.GetPublicKeyBase64())
-	bob.SetPeerPublicKey(alice.GetPublicKeyBase64())
+	alice, bob := newEstablishedPair(t)
 
 	ct, err := alice.Encrypt("secret")
 	if err != nil {
@@ -415,11 +445,7 @@ func TestSessionReplayRejected(t *testing.T) {
 }
 
 func TestSessionAuthFailureDoesNotAdvanceRatchet(t *testing.T) {
-	alice, _ := session.NewSession()
-	bob, _ := session.NewSession()
-
-	alice.SetPeerPublicKey(bob.GetPublicKeyBase64())
-	bob.SetPeerPublicKey(alice.GetPublicKeyBase64())
+	alice, bob := newEstablishedPair(t)
 
 	ct, err := alice.Encrypt("secret")
 	if err != nil {
@@ -452,11 +478,7 @@ func TestSessionAuthFailureDoesNotAdvanceRatchet(t *testing.T) {
 }
 
 func TestSessionForgedHeaderDoesNotAdvanceRatchet(t *testing.T) {
-	alice, _ := session.NewSession()
-	bob, _ := session.NewSession()
-
-	alice.SetPeerPublicKey(bob.GetPublicKeyBase64())
-	bob.SetPeerPublicKey(alice.GetPublicKeyBase64())
+	alice, bob := newEstablishedPair(t)
 
 	// Forge a message with a brand new ratchet pub key and a msgNum that
 	// exceeds Ratchet.maxSkip (100). This causes GetRecvKey to perform a
@@ -541,7 +563,7 @@ func TestInvalidPublicKey(t *testing.T) {
 		t.Error("Expected error for invalid base64")
 	}
 
-	// Valid base64 but wrong length (old single-key format)
+	// Valid base64 but wrong length
 	if err = sess.SetPeerPublicKey("dGVzdA=="); err == nil {
 		t.Error("Expected error for wrong key length")
 	}
@@ -561,12 +583,7 @@ func TestVerificationWords(t *testing.T) {
 		t.Error("Expected nil verification words before session established")
 	}
 
-	if err := alice.SetPeerPublicKey(bob.GetPublicKeyBase64()); err != nil {
-		t.Fatalf("Alice failed to import Bob's key: %v", err)
-	}
-	if err := bob.SetPeerPublicKey(alice.GetPublicKeyBase64()); err != nil {
-		t.Fatalf("Bob failed to import Alice's key: %v", err)
-	}
+	completeHandshake(t, alice, bob)
 
 	aliceWords := alice.GetVerificationWords()
 	bobWords := bob.GetVerificationWords()
@@ -584,4 +601,179 @@ func TestVerificationWords(t *testing.T) {
 	}
 
 	t.Logf("Verification words: %v", aliceWords)
+}
+
+func TestMLKEMRoundTrip(t *testing.T) {
+	dk, err := crypto.GenerateKEMKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKEMKeyPair: %v", err)
+	}
+	ek, err := crypto.ParseKEMPublicKey(dk.EncapsulationKey().Bytes())
+	if err != nil {
+		t.Fatalf("ParseKEMPublicKey: %v", err)
+	}
+	ss, ct := crypto.KEMEncapsulate(ek)
+	if len(ct) != crypto.KEMCiphertextSize {
+		t.Fatalf("ciphertext size %d, want %d", len(ct), crypto.KEMCiphertextSize)
+	}
+	ss2, err := crypto.KEMDecapsulate(dk, ct)
+	if err != nil {
+		t.Fatalf("KEMDecapsulate: %v", err)
+	}
+	if string(ss) != string(ss2) {
+		t.Fatal("ML-KEM shared secrets do not match")
+	}
+}
+
+func TestHybridSecretDependsOnEveryInput(t *testing.T) {
+	ecdh := make([]byte, 32)
+	ssI := make([]byte, 32)
+	ssR := make([]byte, 32)
+	transcript := crypto.HandshakeTranscript([]byte("a"), []byte("b"), []byte("c"), []byte("d"))
+
+	base, err := crypto.DeriveHybridSecret(ecdh, ssI, ssR, transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mutate := func(b []byte) []byte { c := append([]byte(nil), b...); c[0] ^= 1; return c }
+	variants := map[string][]byte{}
+	variants["ecdh"], _ = crypto.DeriveHybridSecret(mutate(ecdh), ssI, ssR, transcript)
+	variants["kemInit"], _ = crypto.DeriveHybridSecret(ecdh, mutate(ssI), ssR, transcript)
+	variants["kemResp"], _ = crypto.DeriveHybridSecret(ecdh, ssI, mutate(ssR), transcript)
+	variants["transcript"], _ = crypto.DeriveHybridSecret(ecdh, ssI, ssR, mutate(transcript))
+	variants["swapped"], _ = crypto.DeriveHybridSecret(ecdh, ssR, mutate(ssI), transcript)
+
+	for name, v := range variants {
+		if string(v) == string(base) {
+			t.Errorf("hybrid secret did not change when %s changed", name)
+		}
+	}
+
+	if _, err := crypto.DeriveHybridSecret(ecdh, ssI[:16], ssR, transcript); err == nil {
+		t.Error("expected error for short ML-KEM secret")
+	}
+}
+
+func TestSessionRejectsLegacyV1Key(t *testing.T) {
+	sess, _ := session.NewSession()
+	legacy := base64.StdEncoding.EncodeToString(make([]byte, 130))
+	err := sess.SetPeerPublicKey(legacy)
+	if err == nil || !strings.Contains(err.Error(), "legacy") {
+		t.Fatalf("expected legacy-key error, got %v", err)
+	}
+}
+
+func TestSessionRejectsOwnKeyAndHandshake(t *testing.T) {
+	alice, _ := session.NewSession()
+	bob, _ := session.NewSession()
+
+	if err := alice.ImportKey(alice.GetPublicKeyBase64()); err == nil {
+		t.Fatal("expected importing own public key to fail")
+	}
+	if err := alice.ImportKey(bob.GetPublicKeyBase64()); err != nil {
+		t.Fatalf("import peer key: %v", err)
+	}
+	if err := alice.ImportKey(alice.GetHandshakeBase64()); err == nil {
+		t.Fatal("expected importing own handshake to fail")
+	}
+	if alice.IsEstablished() {
+		t.Fatal("session must not be established from own handshake")
+	}
+}
+
+func TestSessionHandshakeBeforePublicKeyRejected(t *testing.T) {
+	alice, _ := session.NewSession()
+	bob, _ := session.NewSession()
+	if err := bob.ImportKey(alice.GetPublicKeyBase64()); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.ImportKey(bob.GetHandshakeBase64()); err == nil {
+		t.Fatal("expected handshake import before public key import to fail")
+	}
+	// Alice can still complete the exchange in the right order.
+	if err := alice.ImportKey(bob.GetPublicKeyBase64()); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.ImportKey(bob.GetHandshakeBase64()); err != nil {
+		t.Fatal(err)
+	}
+	if err := bob.ImportKey(alice.GetHandshakeBase64()); err != nil {
+		t.Fatal(err)
+	}
+	ct, _ := alice.Encrypt("hi")
+	if pt, err := bob.Decrypt(ct); err != nil || pt != "hi" {
+		t.Fatalf("decrypt after recovered ordering: %q %v", pt, err)
+	}
+}
+
+func TestSessionRejectsImportAfterEstablished(t *testing.T) {
+	alice, bob := newEstablishedPair(t)
+	if err := alice.ImportKey(bob.GetPublicKeyBase64()); err == nil {
+		t.Fatal("expected public key import after establishment to fail")
+	}
+	if err := alice.ImportKey(bob.GetHandshakeBase64()); err == nil {
+		t.Fatal("expected handshake import after establishment to fail")
+	}
+}
+
+// A tampered ML-KEM ciphertext is not rejected outright (FIPS 203 implicit
+// rejection) but must yield different keys: verification words differ and
+// messages fail to authenticate.
+func TestSessionTamperedHandshakeDetected(t *testing.T) {
+	alice, _ := session.NewSession()
+	bob, _ := session.NewSession()
+	if err := alice.ImportKey(bob.GetPublicKeyBase64()); err != nil {
+		t.Fatal(err)
+	}
+	if err := bob.ImportKey(alice.GetPublicKeyBase64()); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _ := base64.StdEncoding.DecodeString(bob.GetHandshakeBase64())
+	raw[100] ^= 0x01
+	if err := alice.ImportKey(base64.StdEncoding.EncodeToString(raw)); err != nil {
+		t.Fatalf("tampered handshake import: %v", err)
+	}
+	if err := bob.ImportKey(alice.GetHandshakeBase64()); err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Join(alice.GetVerificationWords(), " ") == strings.Join(bob.GetVerificationWords(), " ") {
+		t.Fatal("verification words must differ after handshake tampering")
+	}
+	ct, _ := alice.Encrypt("secret")
+	if _, err := bob.Decrypt(ct); err == nil {
+		t.Fatal("expected decryption to fail after handshake tampering")
+	}
+}
+
+// An attacker who substitutes only the ML-KEM key in Bob's bundle (e.g. a
+// quantum adversary who can already break ECDH) must be detected.
+func TestSessionKEMKeySubstitutionDetected(t *testing.T) {
+	alice, _ := session.NewSession()
+	bob, _ := session.NewSession()
+	mallory, _ := session.NewSession()
+
+	bobRaw, _ := base64.StdEncoding.DecodeString(bob.GetPublicKeyBase64())
+	malRaw, _ := base64.StdEncoding.DecodeString(mallory.GetPublicKeyBase64())
+	forged := append([]byte(nil), bobRaw...)
+	copy(forged[1+130:], malRaw[1+130:]) // replace ML-KEM encapsulation key
+
+	if err := alice.ImportKey(base64.StdEncoding.EncodeToString(forged)); err != nil {
+		t.Fatal(err)
+	}
+	if err := bob.ImportKey(alice.GetPublicKeyBase64()); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.ImportKey(bob.GetHandshakeBase64()); err != nil {
+		t.Fatal(err)
+	}
+	if err := bob.ImportKey(alice.GetHandshakeBase64()); err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Join(alice.GetVerificationWords(), " ") == strings.Join(bob.GetVerificationWords(), " ") {
+		t.Fatal("verification words must differ when the ML-KEM key is substituted")
+	}
 }
