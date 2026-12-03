@@ -1,6 +1,6 @@
 # E2E Message
 
-一个基于命令行的端到端加密通信工具。双方通过交换公钥建立安全通道，使用 ECDH 密钥交换和 AES-256-GCM 加密算法，支持前向保密。
+一个基于命令行的端到端加密通信工具。双方通过交换公钥建立安全通道，使用后量子混合密钥交换（P-256 ECDH + ML-KEM-1024）和 AES-256-GCM 加密算法，支持前向保密。
 
 [English](README.md)
 
@@ -45,12 +45,26 @@ BPx7kG...（Base64 编码的公钥）
 
 ### 3. 导入对方公钥
 
-使用 `key` 命令导入对方的公钥：
+使用 `key` 命令导入对方的公钥。程序会输出一段**握手数据**（后量子 ML-KEM 密文），需要发回给对方：
 
 ```
 > key BQx8mH...（对方的公钥）
 Peer public key imported successfully!
-Secure channel established. You can now encrypt and decrypt messages.
+
+Send this handshake to your peer (post-quantum ML-KEM ciphertext):
+EnF3a9...（Base64 编码的握手数据）
+
+Then import the peer's handshake with: key <their-handshake>
+```
+
+### 4. 导入对方握手数据
+
+同样使用 `key` 命令导入对方发来的握手数据：
+
+```
+> key EmQ1c2...（对方的握手数据）
+Peer handshake imported successfully!
+Secure channel established (hybrid P-256 + ML-KEM-1024). You can now encrypt and decrypt messages.
 
 === Security Verification ===
 Verify these words match on both sides to ensure no MITM attack:
@@ -59,7 +73,7 @@ Verify these words match on both sides to ensure no MITM attack:
 
 双方需要确认显示的验证词完全一致，以排除中间人攻击。
 
-### 4. 发送加密消息
+### 5. 发送加密消息
 
 使用 `e` 命令加密消息：
 
@@ -70,7 +84,7 @@ Verify these words match on both sides to ensure no MITM attack:
 
 将输出的整行内容（数字和密文）发送给对方。
 
-### 5. 接收并解密消息
+### 6. 接收并解密消息
 
 收到对方发来的密文后，直接粘贴即可自动解密：
 
@@ -89,7 +103,7 @@ Verify these words match on both sides to ensure no MITM attack:
 
 | 命令 | 说明 |
 |------|------|
-| `key <公钥>` | 导入对方公钥，建立安全通道 |
+| `key <公钥>` / `key <握手数据>` | 先导入对方公钥（输出己方握手数据），再导入对方握手数据以建立安全通道 |
 | `e <明文>` | 加密消息 |
 | `d <序号> <密文>` | 解密消息 |
 | `<序号> <密文>` | 自动解密（输入以数字开头时触发） |
@@ -111,19 +125,19 @@ Verify these words match on both sides to ensure no MITM attack:
 
 ### 消息格式
 
-加密后的输出格式为 `序号 密文`，例如：
+加密后的输出格式为 `序号 上一链长度 棘轮公钥 密文`，例如：
 
 ```
-0 base64encodedciphertext...
-1 anotherbase64ciphertext...
-2 yetanotherbase64ciphertext...
+0 0 BH3k... base64ciphertext...
+1 0 BH3k... base64ciphertext...
+0 2 BKq9... base64ciphertext...
 ```
 
-序号从 0 开始递增。解密时需要提供完整的序号和密文。
+序号在每条发送链内从 0 开始递增，棘轮公钥更换时归零；第二个字段是上一条发送链的长度，接收方据此保留仍在路上的消息的密钥。请始终复制整行。
 
 ### 前向保密
 
-每条消息使用独立的密钥加密。即使某条消息的密钥泄露，也不会影响其他消息的安全性。工具支持乱序接收消息，最多可以容忍 100 条跳跃消息。
+每条消息使用独立的密钥加密。即使某条消息的密钥泄露，也不会影响其他消息的安全性。工具支持乱序和延迟到达的消息（包括来自上一棘轮轮次的消息，以及双方同时发送的消息），每条链最多容忍 100 条跳跃消息（总缓存上限 1000 条）。
 
 ### 验证词
 
@@ -142,7 +156,10 @@ Alice                                    Bob
 启动程序，得到公钥 A                       启动程序，得到公钥 B
         ──── 公钥 A ────>
         <──── 公钥 B ────
-key <公钥B>                               key <公钥A>
+key <公钥B> → 输出握手 HA                 key <公钥A> → 输出握手 HB
+        ──── 握手 HA ────>
+        <──── 握手 HB ────
+key <HB>                                  key <HA>
 确认验证词一致                             确认验证词一致
 e 你好
         ──── 0 密文 ────>
@@ -154,11 +171,25 @@ e 你好
 
 ## 技术细节
 
-- 密钥交换：ECDH (P-256)
+- 密钥交换：P-256 ECDH + ML-KEM-1024（NIST FIPS 203）混合
 - 对称加密：AES-256-GCM
 - 密钥派生：HKDF-SHA256
-- 前向保密：基于 HKDF 的棘轮机制
-- 验证词：从共享密钥的 SHA256 哈希中提取
+- 前向保密：Double Ratchet（HKDF 对称链 + P-256 DH 棘轮）
+- 验证词：从混合主密钥派生
+
+### 后量子混合握手
+
+每个公钥包含 P-256 ECDH 公钥、P-256 棘轮公钥和 ML-KEM-1024 封装公钥（约 2268 个 Base64 字符）。导入对方公钥后，双方各自向对方封装一个新的 ML-KEM 共享密钥，并把密文作为握手数据发给对方（约 2092 个字符）。会话主密钥为：
+
+```
+HKDF-SHA256(ECDH || ML-KEM_发起方 || ML-KEM_响应方, info = 所有公钥与密文的转录哈希)
+```
+
+只要 P-256 ECDH 与 ML-KEM-1024 **任意一个**未被攻破，主密钥就是安全的：即使未来量子计算机攻破椭圆曲线，也无法解密今天被截获的流量（"先存储、后解密"攻击）；而如果较新的 ML-KEM 被发现缺陷，安全性也不会低于现有的经典水平。所有棘轮密钥都由该主密钥派生，因此每条消息都具备后量子机密性。
+
+限制：每次回复时的 DH 棘轮步骤仍为经典 P-256，因此"被攻破后自愈"（会话状态泄露后的恢复）只对经典攻击者成立。
+
+v0.3 的密钥与 v0.2.x 不兼容，双方都需要升级。
 
 ## 运行测试
 

@@ -1,6 +1,6 @@
 # E2E Message
 
-A command-line end-to-end encryption tool. Two parties establish a secure channel by exchanging public keys, using ECDH key exchange and AES-256-GCM encryption with forward secrecy.
+A command-line end-to-end encryption tool. Two parties establish a secure channel by exchanging public keys, using a post-quantum hybrid key exchange (P-256 ECDH + ML-KEM-1024) and AES-256-GCM encryption with forward secrecy.
 
 [中文文档](README_zh.md)
 
@@ -45,12 +45,26 @@ Share your public key with the other party through any channel (chat, email, etc
 
 ### 3. Import Peer's Public Key
 
-Use the `key` command to import the other party's public key:
+Use the `key` command to import the other party's public key. This prints a **handshake** (a post-quantum ML-KEM ciphertext) that you send back to your peer:
 
 ```
 > key BQx8mH... (peer's public key)
 Peer public key imported successfully!
-Secure channel established. You can now encrypt and decrypt messages.
+
+Send this handshake to your peer (post-quantum ML-KEM ciphertext):
+EnF3a9... (Base64-encoded handshake)
+
+Then import the peer's handshake with: key <their-handshake>
+```
+
+### 4. Import Peer's Handshake
+
+Use the same `key` command to import the handshake your peer sent you:
+
+```
+> key EmQ1c2... (peer's handshake)
+Peer handshake imported successfully!
+Secure channel established (hybrid P-256 + ML-KEM-1024). You can now encrypt and decrypt messages.
 
 === Security Verification ===
 Verify these words match on both sides to ensure no MITM attack:
@@ -59,7 +73,7 @@ Verify these words match on both sides to ensure no MITM attack:
 
 Both parties must confirm that the verification words are identical to rule out a man-in-the-middle attack.
 
-### 4. Send an Encrypted Message
+### 5. Send an Encrypted Message
 
 Use the `e` command to encrypt a message:
 
@@ -70,7 +84,7 @@ Use the `e` command to encrypt a message:
 
 Send the entire output line (number and ciphertext) to the other party.
 
-### 5. Receive and Decrypt a Message
+### 6. Receive and Decrypt a Message
 
 Paste the received ciphertext directly to auto-decrypt:
 
@@ -89,7 +103,7 @@ You can also use the `d` command to decrypt explicitly:
 
 | Command | Description |
 |---------|-------------|
-| `key <public-key>` | Import peer's public key and establish a secure channel |
+| `key <public-key>` / `key <handshake>` | Import peer's public key (prints your handshake), then peer's handshake to establish the secure channel |
 | `e <plaintext>` | Encrypt a message |
 | `d <number> <ciphertext>` | Decrypt a message |
 | `<number> <ciphertext>` | Auto-decrypt (triggered when input starts with a number) |
@@ -111,19 +125,19 @@ This indicates that the last decrypted message had sequence number 3.
 
 ### Message Format
 
-Encrypted output follows the format `number ciphertext`, for example:
+Encrypted output follows the format `number prev-chain-length ratchet-key ciphertext`, for example:
 
 ```
-0 base64encodedciphertext...
-1 anotherbase64ciphertext...
-2 yetanotherbase64ciphertext...
+0 0 BH3k... base64ciphertext...
+1 0 BH3k... base64ciphertext...
+0 2 BKq9... base64ciphertext...
 ```
 
-Sequence numbers start from 0 and increment. Both the number and ciphertext are required for decryption.
+The number starts from 0 within each sending chain and resets when your ratchet key rotates; the second field is the length of your previous chain, which lets the receiver keep keys for messages that are still in transit. Always copy the whole line.
 
 ### Forward Secrecy
 
-Each message is encrypted with an independent key. Even if one message key is compromised, other messages remain secure. The tool supports out-of-order message delivery, tolerating up to 100 skipped messages.
+Each message is encrypted with an independent key. Even if one message key is compromised, other messages remain secure. The tool supports out-of-order and delayed delivery — including messages from an earlier ratchet epoch and messages sent by both sides at the same time — tolerating up to 100 skipped messages per chain (at most 1000 cached in total).
 
 ### Verification Words
 
@@ -142,7 +156,10 @@ Alice                                    Bob
 Start program, get public key A          Start program, get public key B
         ──── public key A ────>
         <──── public key B ────
-key <keyB>                               key <keyA>
+key <keyB>  → prints handshake HA        key <keyA>  → prints handshake HB
+        ──── handshake HA ────>
+        <──── handshake HB ────
+key <HB>                                 key <HA>
 Confirm verification words match         Confirm verification words match
 e Hello
         ──── 0 ciphertext ────>
@@ -154,11 +171,25 @@ Paste "0 ciphertext" to decrypt
 
 ## Technical Details
 
-- Key exchange: ECDH (P-256)
+- Key exchange: hybrid P-256 ECDH + ML-KEM-1024 (NIST FIPS 203)
 - Symmetric encryption: AES-256-GCM
 - Key derivation: HKDF-SHA256
-- Forward secrecy: HKDF-based ratchet mechanism
-- Verification words: Derived from SHA256 hash of the shared key
+- Forward secrecy: Double Ratchet (HKDF symmetric chains + P-256 DH ratchet)
+- Verification words: derived from the hybrid master secret
+
+### Post-Quantum Hybrid Handshake
+
+Each public key bundle contains a P-256 ECDH key, a P-256 ratchet key and an ML-KEM-1024 encapsulation key (~2268 Base64 chars). After importing the peer's bundle, each side encapsulates a fresh ML-KEM secret to the peer and sends the ciphertext as its handshake (~2092 chars). The session master secret is
+
+```
+HKDF-SHA256(ECDH || ML-KEM_initiator || ML-KEM_responder, info = transcript hash of all bundles and ciphertexts)
+```
+
+It stays secret as long as **either** P-256 ECDH **or** ML-KEM-1024 is unbroken: a quantum computer that breaks elliptic curves cannot decrypt recorded traffic ("harvest now, decrypt later"), and a flaw in the newer ML-KEM does not drop security below today's classical level. Since every ratchet key is derived from this master secret, all messages inherit post-quantum confidentiality.
+
+Limitation: the per-reply DH ratchet steps remain classical P-256, so post-compromise recovery (healing after a device's session state is stolen) only holds against a classical attacker.
+
+v0.3 keys are not compatible with v0.2.x; both parties must upgrade.
 
 ## Running Tests
 

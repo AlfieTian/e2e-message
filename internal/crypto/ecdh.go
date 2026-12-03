@@ -12,7 +12,8 @@ import (
 
 // protocolSalt is a fixed, domain-specific HKDF salt derived from the protocol identifier.
 // Using a non-nil salt strengthens key derivation against cross-protocol attacks.
-var protocolSalt = sha256.Sum256([]byte("e2e-message-protocol-v1"))
+// v2 = hybrid P-256 + ML-KEM-1024 handshake; v1 (classical-only) keys are incompatible.
+var protocolSalt = sha256.Sum256([]byte("e2e-message-protocol-v2"))
 
 // GenerateKeyPair generates a new ECDH key pair using P-256 curve.
 func GenerateKeyPair() (*ecdh.PrivateKey, error) {
@@ -36,8 +37,9 @@ func DeriveAESKey(sharedSecret []byte) ([]byte, error) {
 }
 
 // DeriveInitialChains derives three independent 32-byte values (rootKey, chainAB, chainBA)
-// from both the ECDH shared secret and the DH ratchet shared secret.
-// Using both secrets ensures the chains are bound to the full key exchange.
+// from both the handshake master secret and the DH ratchet shared secret.
+// ecdhSecret is the hybrid (ECDH + ML-KEM) master secret from DeriveHybridSecret, so the
+// root key — and every chain derived from it — inherits post-quantum confidentiality.
 // chainAB is the initiator→responder chain; chainBA is the responder→initiator chain.
 func DeriveInitialChains(ecdhSecret, ratchetDH []byte) (rootKey, chainAB, chainBA []byte, err error) {
 	ikm := make([]byte, len(ecdhSecret)+len(ratchetDH))
