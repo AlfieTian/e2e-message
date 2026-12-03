@@ -294,54 +294,58 @@ func (s *Session) SetPeerHandshake(base64Handshake string) error {
 }
 
 // Encrypt encrypts plaintext using the Double Ratchet.
-// Message format: "<msgNum> <ratchetPubB64> <ciphertextB64>"
+// Message format: "<msgNum> <prevChainLen> <ratchetPubB64> <ciphertextB64>"
 //
-// The ratchet public key and message number are included as GCM additional authenticated
-// data (AAD), binding the ciphertext to its exact position in the session. Any attempt
-// to replay or reorder ciphertexts causes authentication to fail.
+// The whole header (ratchet public key, previous chain length and message number) is
+// included as GCM additional authenticated data (AAD), binding the ciphertext to its exact
+// position in the session. Any attempt to replay, reorder or edit headers causes
+// authentication to fail.
 func (s *Session) Encrypt(plaintext string) (string, error) {
 	if !s.established {
 		return "", fmt.Errorf("session not established: complete the key exchange first")
 	}
 
-	msgKey, msgNum, ratchetPub, err := s.ratchet.NextSendKey()
+	msgKey, header, err := s.ratchet.NextSendKey()
 	if err != nil {
 		return "", fmt.Errorf("failed to get message key: %w", err)
 	}
 	defer crypto.ZeroBytes(msgKey)
 
-	aad := buildAAD(ratchetPub, msgNum)
-	ciphertext, err := crypto.Encrypt([]byte(plaintext), msgKey, aad)
+	ciphertext, err := crypto.Encrypt([]byte(plaintext), msgKey, buildAAD(header))
 	if err != nil {
 		return "", fmt.Errorf("encryption failed: %w", err)
 	}
 
-	return fmt.Sprintf("%d %s %s",
-		msgNum,
-		base64.StdEncoding.EncodeToString(ratchetPub),
+	return fmt.Sprintf("%d %d %s %s",
+		header.N,
+		header.PN,
+		base64.StdEncoding.EncodeToString(header.RatchetPub),
 		base64.StdEncoding.EncodeToString(ciphertext),
 	), nil
 }
 
 // Decrypt decrypts a formatted ciphertext produced by Encrypt.
-// Expected format: "<msgNum> <ratchetPubB64> <ciphertextB64>"
+// Expected format: "<msgNum> <prevChainLen> <ratchetPubB64> <ciphertextB64>"
 func (s *Session) Decrypt(input string) (string, error) {
 	if !s.established {
 		return "", fmt.Errorf("session not established: complete the key exchange first")
 	}
 
-	parts := strings.SplitN(input, " ", 3)
-	if len(parts) != 3 {
-		return "", fmt.Errorf("invalid format: expected 'msgNum ratchetPubB64 ciphertextB64'")
+	parts := strings.Fields(input)
+	if len(parts) != 4 {
+		return "", fmt.Errorf("invalid format: expected 'msgNum prevChainLen ratchetPubB64 ciphertextB64'")
 	}
 
-	msgNumU64, err := strconv.ParseUint(parts[0], 10, 32)
+	msgNum, err := strconv.ParseUint(parts[0], 10, 32)
 	if err != nil {
 		return "", fmt.Errorf("invalid message number: %w", err)
 	}
-	msgNum := uint32(msgNumU64)
+	prevChainLen, err := strconv.ParseUint(parts[1], 10, 32)
+	if err != nil {
+		return "", fmt.Errorf("invalid previous chain length: %w", err)
+	}
 
-	ratchetPub, err := base64.StdEncoding.DecodeString(parts[1])
+	ratchetPub, err := base64.StdEncoding.DecodeString(parts[2])
 	if err != nil {
 		return "", fmt.Errorf("invalid ratchet public key encoding: %w", err)
 	}
@@ -349,38 +353,39 @@ func (s *Session) Decrypt(input string) (string, error) {
 		return "", fmt.Errorf("invalid ratchet public key length: expected %d bytes", pubKeySize)
 	}
 
-	ciphertext, err := base64.StdEncoding.DecodeString(parts[2])
+	ciphertext, err := base64.StdEncoding.DecodeString(parts[3])
 	if err != nil {
 		return "", fmt.Errorf("invalid ciphertext encoding: %w", err)
 	}
 
+	header := crypto.Header{RatchetPub: ratchetPub, PN: uint32(prevChainLen), N: uint32(msgNum)}
+
 	snapshot := s.ratchet.Snapshot()
 	defer snapshot.Wipe()
-	msgKey, err := s.ratchet.GetRecvKey(ratchetPub, msgNum)
+	msgKey, err := s.ratchet.GetRecvKey(header)
 	if err != nil {
-		s.ratchet.Restore(snapshot)
 		return "", fmt.Errorf("failed to get message key: %w", err)
 	}
 	defer crypto.ZeroBytes(msgKey)
 
-	aad := buildAAD(ratchetPub, msgNum)
-	plaintext, err := crypto.Decrypt(ciphertext, msgKey, aad)
+	plaintext, err := crypto.Decrypt(ciphertext, msgKey, buildAAD(header))
 	if err != nil {
 		s.ratchet.Restore(snapshot)
 		return "", fmt.Errorf("decryption failed: %w", err)
 	}
 
-	s.lastRecvMsgNum = msgNum
+	s.lastRecvMsgNum = header.N
 	return string(plaintext), nil
 }
 
 // buildAAD constructs the GCM additional authenticated data:
-// ratchetPub (65 bytes) || msgNum (4 bytes, big-endian).
+// ratchetPub (65 bytes) || PN (4 bytes, big-endian) || N (4 bytes, big-endian).
 // This binds each ciphertext to its ratchet epoch and position, preventing replay.
-func buildAAD(ratchetPub []byte, msgNum uint32) []byte {
-	aad := make([]byte, len(ratchetPub)+4)
-	copy(aad, ratchetPub)
-	binary.BigEndian.PutUint32(aad[len(ratchetPub):], msgNum)
+func buildAAD(h crypto.Header) []byte {
+	aad := make([]byte, len(h.RatchetPub)+8)
+	copy(aad, h.RatchetPub)
+	binary.BigEndian.PutUint32(aad[len(h.RatchetPub):], h.PN)
+	binary.BigEndian.PutUint32(aad[len(h.RatchetPub)+4:], h.N)
 	return aad
 }
 

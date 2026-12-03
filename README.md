@@ -125,19 +125,19 @@ This indicates that the last decrypted message had sequence number 3.
 
 ### Message Format
 
-Encrypted output follows the format `number ciphertext`, for example:
+Encrypted output follows the format `number prev-chain-length ratchet-key ciphertext`, for example:
 
 ```
-0 base64encodedciphertext...
-1 anotherbase64ciphertext...
-2 yetanotherbase64ciphertext...
+0 0 BH3k... base64ciphertext...
+1 0 BH3k... base64ciphertext...
+0 2 BKq9... base64ciphertext...
 ```
 
-Sequence numbers start from 0 and increment. Both the number and ciphertext are required for decryption.
+The number starts from 0 within each sending chain and resets when your ratchet key rotates; the second field is the length of your previous chain, which lets the receiver keep keys for messages that are still in transit. Always copy the whole line.
 
 ### Forward Secrecy
 
-Each message is encrypted with an independent key. Even if one message key is compromised, other messages remain secure. The tool supports out-of-order message delivery, tolerating up to 100 skipped messages.
+Each message is encrypted with an independent key. Even if one message key is compromised, other messages remain secure. The tool supports out-of-order and delayed delivery — including messages from an earlier ratchet epoch and messages sent by both sides at the same time — tolerating up to 100 skipped messages per chain (at most 1000 cached in total).
 
 ### Verification Words
 

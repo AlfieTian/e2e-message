@@ -220,7 +220,7 @@ func handleEncrypt(sess *session.Session, plaintext string) {
 
 func handleDecrypt(sess *session.Session, ciphertext string) {
 	if ciphertext == "" {
-		fmt.Println("Usage: <msgNum> <base64-ciphertext>")
+		fmt.Println("Usage: <msgNum> <prevChainLen> <ratchetKey> <ciphertext>")
 		return
 	}
 
@@ -259,7 +259,7 @@ func handleStatus(sess *session.Session) {
 		if recv > 0 {
 			fmt.Printf("Last received message: #%d\n", sess.GetLastRecvMsgNum())
 		}
-		fmt.Println("(Double Ratchet: each message uses a unique key; DH step on every reply)")
+		fmt.Println("(Double Ratchet: each message uses a unique key; DH step on each new peer ratchet key)")
 	}
 }
 
@@ -268,7 +268,7 @@ func handleHelp() {
 	fmt.Println()
 	fmt.Println("  key <peer-key>           Import peer's public key, then peer's handshake")
 	fmt.Println("  e <plaintext>            Encrypt a message")
-	fmt.Println("  <msgNum> <ratchetKey> <ciphertext>  Decrypt (auto-detected, no 'd' needed)")
+	fmt.Println("  <msgNum> <prevChainLen> <ratchetKey> <ciphertext>  Decrypt (auto-detected, no 'd' needed)")
 	fmt.Println("  status                   Show current session status")
 	fmt.Println("  help                     Show this help message")
 	fmt.Println("  quit / exit / q          Exit the program")
@@ -283,14 +283,14 @@ func handleHelp() {
 	fmt.Println("4. Verify the 5 words match on both sides (MITM protection)")
 	fmt.Println("5. Encrypt: e <your message>")
 	fmt.Println("6. Decrypt: paste the received message directly")
-	fmt.Println("   Format: <msgNum> <ratchetPubKey> <ciphertext>")
+	fmt.Println("   Format: <msgNum> <prevChainLen> <ratchetPubKey> <ciphertext>")
 	fmt.Println()
 	fmt.Println("=== Security ===")
 	fmt.Println()
 	fmt.Println("  - Hybrid post-quantum handshake: P-256 ECDH + ML-KEM-1024 (FIPS 203);")
 	fmt.Println("    secure as long as either algorithm is unbroken")
 	fmt.Println("  - Double Ratchet: symmetric + DH ratchet for forward secrecy and break-in recovery")
-	fmt.Println("  - DH ratchet step performed before every reply (after receiving a message)")
+	fmt.Println("  - DH ratchet step whenever a message with a new peer ratchet key arrives")
 	fmt.Println("  - GCM AAD binds each ciphertext to its session position (replay protection)")
 	fmt.Println()
 	fmt.Println("=== Exit ===")
